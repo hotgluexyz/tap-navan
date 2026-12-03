@@ -19,7 +19,7 @@ A [Singer](https://www.singer.io/) tap that extracts data from **Navan**. It is 
 
 Includes travel-linked fields `trip_uuid`, `trip_name`, and `trip_purpose` (from the `BOOKING` field group / `booking_details`, promoted to the record root).
 
-Pagination uses `has_next` with the response `next_cursor` passed as the `cursor` query param. Requests filter with `date_modified.from` / `date_modified.to` (stream bookmark if present, else optional `start_date`, else Navan ~2-month lookback). Because those filters are day-granular, the tap also drops records at or before that starting timestamp.
+Pagination uses `has_next` with the response `next_cursor` passed as the `cursor` query param. Requests filter with `date_modified.from` / `date_modified.to` (stream bookmark minus 4 hours if present — to catch delayed Navan updates — else optional `start_date`, else Navan ~2-month lookback). Because those filters are day-granular, the tap also drops records at or before that starting timestamp. Re-exports within the 4-hour window are expected.
 
 ## Requirements
 
