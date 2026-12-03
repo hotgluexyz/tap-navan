@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, ClassVar
 
 from dateutil.relativedelta import relativedelta
@@ -13,6 +13,9 @@ from tap_navan.client import NavanStream
 
 # Navan rejects date filter ranges outside this lookback window.
 _MAX_DATE_LOOKBACK = relativedelta(months=2)
+
+# Re-fetch recent rows so delayed API updates are not skipped past the bookmark.
+_INCREMENTAL_LOOKBACK = timedelta(hours=4)
 
 
 class TransactionsStream(NavanStream):
@@ -139,15 +142,17 @@ class TransactionsStream(NavanStream):
         return ts
 
     def _replication_start(self, context: dict | None) -> datetime | None:
-        """Return bookmark if present, else config start_date.
+        """Return bookmark minus lookback if present, else config start_date.
 
         Avoids get_starting_timestamp, which folds start_date into the SDK
         starting_replication_value and can override a newer bookmark.
+        Subtracts _INCREMENTAL_LOOKBACK from the bookmark so delayed Navan
+        updates are not skipped when a faster record advances state.
         """
         state = self.get_context_state(context) or {}
         bookmark = state.get("replication_key_value")
         if bookmark is not None:
-            return self._parse_timestamp(bookmark)
+            return self._parse_timestamp(bookmark) - _INCREMENTAL_LOOKBACK
 
         start_date_raw = self.config.get("start_date")
         if start_date_raw:
