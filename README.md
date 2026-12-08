@@ -8,18 +8,18 @@ A [Singer](https://www.singer.io/) tap that extracts data from **Navan**. It is 
 - **OAuth2** `client_credentials` grant via Hotglue (`access_token_support` on the tap).
 
 - Configurable **`api_url`** and optional **`start_date`** (see [Configuration](#configuration)).
-- Incremental sync via **`modified_timestamp`** bookmark, applied as Navan **`date_modified.from` / `date_modified.to`** query filters.
+- Full re-pull of exportable rows (no incremental bookmark) via Navan **`date_modified.from` / `date_modified.to`** query filters.
 
 ### Streams
 
 | Stream | Endpoint / notes | Primary key | Replication key |
 | ------ | ---------------- | ----------- | ----------------- |
-| `transactions` | `GET /expense/transactions` (`type=TRANSACTIONS,MANUAL_TRANSACTIONS,CONNECT`, `include_field_group=ERP,BOOKING`) — Navan cards, Connect cards, and manual reimbursements | `id` | `modified_timestamp` |
-| `statement_payments` | `GET /expense/statement-payments` (`include_field_group=ERP`; no `erp_sync_status` / `type` filters) — card statement payments/refunds. Payment `posted_amount` is negative; Refund is positive. | `id` | `modified_timestamp` |
+| `transactions` | `GET /expense/transactions` (`erp_sync_status=READY_TO_EXPORT`, `type=TRANSACTIONS,MANUAL_TRANSACTIONS,CONNECT`, `include_field_group=ERP,BOOKING`) — Navan cards, Connect cards, and manual reimbursements | `id` | — (full table) |
+| `statement_payments` | `GET /expense/statement-payments` (`include_field_group=ERP`; no `erp_sync_status` / `type` filters) — card statement payments/refunds. Payment `posted_amount` is negative; Refund is positive. | `id` | — (full table) |
 
 Includes travel-linked fields `trip_uuid`, `trip_name`, and `trip_purpose` (from the `BOOKING` field group / `booking_details`, promoted to the record root).
 
-Pagination uses `has_next` with the response `next_cursor` passed as the `cursor` query param. Requests filter with `date_modified.from` / `date_modified.to` (stream bookmark minus 4 hours if present — to catch delayed Navan updates — else optional `start_date`, else Navan ~2-month lookback). Because those filters are day-granular, the tap also drops records at or before that starting timestamp. Re-exports within the 4-hour window are expected.
+Pagination uses `has_next` with the response `next_cursor` passed as the `cursor` query param. Requests filter with `date_modified.from` / `date_modified.to`: on a full sync (no prior state) optional `start_date` (else Navan's ~2-month lookback); on subsequent syncs, the first of the prior month through today. This re-pulls READY_TO_EXPORT / recent rows so updates are not skipped after an earlier sync.
 
 ## Requirements
 
@@ -54,7 +54,7 @@ tap-navan --help
 
 | Setting | Type | Required | Default | Description |
 | ------- | ---- | -------- | ------- | ----------- |
-| `start_date` | string (datetime) | no | — | Optional earliest `date_modified` when no bookmark exists yet (clamped to Navan's ~2-month lookback). Ignored once stream state has a bookmark. |
+| `start_date` | string (datetime) | no | — | Optional earliest `date_modified` on a full sync with no prior state (clamped to Navan's ~2-month lookback). Ignored on subsequent syncs, which use the first of the prior month through today. |
 | `api_url` | string | no | `https://api.navan.com/v1` | Base URL for the API. |
 | `client_id` | string | yes | — | OAuth client ID. |
 | `client_secret` | string | yes | — | OAuth client secret. |
