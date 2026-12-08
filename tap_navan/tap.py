@@ -31,9 +31,10 @@ class TapNavan(Tap):
             "start_date",
             th.DateTimeType,
             description=(
-                "Optional earliest date_modified when no bookmark exists yet "
-                "(clamped to Navan's ~2-month lookback). Ignored once stream "
-                "state has a bookmark."
+                "Optional earliest date_modified on a full sync with no prior "
+                "state (clamped to Navan's ~2-month lookback). Ignored on "
+                "subsequent syncs, which use the first of the prior month "
+                "through today."
             ),
         ),
         th.Property(

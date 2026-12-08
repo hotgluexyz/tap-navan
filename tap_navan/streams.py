@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import Any, ClassVar
 
 from dateutil.relativedelta import relativedelta
@@ -14,17 +14,18 @@ from tap_navan.client import NavanStream
 # Navan rejects date filter ranges outside this lookback window.
 _MAX_DATE_LOOKBACK = relativedelta(months=2)
 
-# Re-fetch recent rows so delayed API updates are not skipped past the bookmark.
-_INCREMENTAL_LOOKBACK = timedelta(hours=4)
-
 
 class TransactionsStream(NavanStream):
-    """Stream for Navan expense transactions."""
+    """Stream for Navan expense transactions.
+
+    Always re-pulls READY_TO_EXPORT rows (no incremental bookmark) so updates
+    that stay exportable are not skipped after a prior sync.
+    """
 
     name = "transactions"
     path = "/expense/transactions?erp_sync_status=READY_TO_EXPORT"
     primary_keys: ClassVar[list[str]] = ["id"]
-    replication_key = "modified_timestamp"
+    replication_key = None
 
     schema = th.PropertiesList(
         th.Property("id", th.StringType, description="Transaction UUID"),
@@ -40,7 +41,7 @@ class TransactionsStream(NavanStream):
         th.Property(
             "modified_timestamp",
             th.DateTimeType,
-            description="Last modification time; used as the replication key",
+            description="Last modification time",
         ),
         th.Property("posted_amount", th.StringType),
         th.Property("posted_currency", th.StringType),
@@ -135,45 +136,54 @@ class TransactionsStream(NavanStream):
     ).to_dict()
 
     def _parse_timestamp(self, value: Any) -> datetime:
-        """Parse an API / state timestamp into a timezone-aware UTC datetime."""
+        """Parse an API / config timestamp into a timezone-aware UTC datetime."""
         ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         return ts
 
-    def _replication_start(self, context: dict | None) -> datetime | None:
-        """Return bookmark minus lookback if present, else config start_date.
+    def _has_prior_state(self, context: dict | None) -> bool:
+        """Return True when this is not a fresh full sync (prior bookmarks exist).
 
-        Avoids get_starting_timestamp, which folds start_date into the SDK
-        starting_replication_value and can override a newer bookmark.
-        Subtracts _INCREMENTAL_LOOKBACK from the bookmark so delayed Navan
-        updates are not skipped when a faster record advances state.
+        The SDK creates an empty bookmark dict at sync start, so only non-empty
+        stream state counts. The result is cached for the run so writing the
+        ``windowed_resync`` marker does not change the date window mid-sync.
         """
-        state = self.get_context_state(context) or {}
-        bookmark = state.get("replication_key_value")
-        if bookmark is not None:
-            return self._parse_timestamp(bookmark) - _INCREMENTAL_LOOKBACK
+        del context  # Partitioned state is not used; bookmarks are stream-level.
+        cached = getattr(self, "_has_prior_state_cached", None)
+        if cached is not None:
+            return cached
 
-        start_date_raw = self.config.get("start_date")
-        if start_date_raw:
-            return self._parse_timestamp(start_date_raw)
-        return None
+        stream_state = ((self.tap_state or {}).get("bookmarks") or {}).get(
+            self.name
+        ) or {}
+        result = bool(stream_state)
+        self._has_prior_state_cached = result
+        return result
 
     def _date_modified_bounds(self, context: dict | None) -> tuple[date, date]:
         """Return a date_modified range within Navan's lookback limit.
 
-        Prefers the stream bookmark, then config start_date, then Navan's max
-        lookback.
+        Full sync (no prior state): optional ``start_date``, else max lookback.
+        Subsequent syncs: first day of the prior month through today (last two
+        calendar periods), so READY_TO_EXPORT rows can be re-pulled after updates.
         """
         today = datetime.now(timezone.utc).date()
         earliest_allowed = today - _MAX_DATE_LOOKBACK
-        start = earliest_allowed
 
-        starting = self._replication_start(context)
-        if starting is not None:
-            start = starting.date()
+        if self._has_prior_state(context):
+            start = today.replace(day=1) - relativedelta(months=1)
+        else:
+            start = earliest_allowed
+            start_date_raw = self.config.get("start_date")
+            if start_date_raw:
+                start = self._parse_timestamp(start_date_raw).date()
 
         return max(start, earliest_allowed), today
+
+    def _mark_windowed_resync(self, context: dict | None) -> None:
+        """Persist a marker so the next job uses the rolling two-period window."""
+        self.get_context_state(context)["windowed_resync"] = True
 
     @override
     def get_url_params(
@@ -184,6 +194,7 @@ class TransactionsStream(NavanStream):
         """Add transaction filters required by the expense transactions endpoint."""
         params = super().get_url_params(context, next_page_token)
         date_from, date_to = self._date_modified_bounds(context)
+        self._mark_windowed_resync(context)
         params.update(
             {
                 # TRANSACTIONS = Navan cards; CONNECT = BYO cards; MANUAL = reimbursements
@@ -198,17 +209,10 @@ class TransactionsStream(NavanStream):
 
     @override
     def post_process(self, row: dict, context: dict | None = None) -> dict | None:
-        """Promote trip_* from booking_details; drop records at or before bookmark."""
+        """Promote trip_* from booking_details onto the record root."""
         booking = row.get("booking_details") or {}
         for key in ("trip_uuid", "trip_name", "trip_purpose"):
             row.setdefault(key, booking.get(key))
-
-        # date_modified filters are day-granular - skip already-synced rows.
-        starting = self._replication_start(context)
-        if starting is not None:
-            rep_key = row.get(self.replication_key)
-            if rep_key is not None and self._parse_timestamp(rep_key) <= starting:
-                return None
         return row
 
 
@@ -227,6 +231,7 @@ class StatementPaymentsStream(TransactionsStream):
         """Date-modified bounds only — no transactions filter."""
         params = super(TransactionsStream, self).get_url_params(context, next_page_token)
         date_from, date_to = self._date_modified_bounds(context)
+        self._mark_windowed_resync(context)
         params.update(
             {
                 "date_modified.from": date_from.isoformat(),
